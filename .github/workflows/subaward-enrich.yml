@@ -1,0 +1,35 @@
+name: Subaward Enrichment
+
+# Checks a batch of awards for subawards (sub-recipients) every 4 hours.
+# Separate cadence from the funding-opportunity enrichment (every 2 hours)
+# since subrecipient structure changes far less often than an award's
+# matched opportunity does, and each run costs one USASpending API call
+# per award in the batch.
+
+on:
+  schedule:
+    - cron: '0 */4 * * *'
+  workflow_dispatch: {}
+
+jobs:
+  enrich:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install wrangler
+        run: npm install --no-save wrangler@latest
+
+      - name: Run subaward enrichment
+        working-directory: usaspending-sync-worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          PATH="$PWD/../node_modules/.bin:$PATH" node subaward-enrich.cjs
