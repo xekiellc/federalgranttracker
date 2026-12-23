@@ -19,6 +19,17 @@
 // GitHub Actions scheduled workflow, which runs from different network
 // infrastructure).
 //
+// UPDATE 2 (2026-12-22): every scheduled run since at least 2026-12-20 was
+// failing with a 422 from USASpending: "'award_type_codes' must only
+// contain types from one group." GRANT_AWARD_TYPE_CODES had been expanded at
+// some point to ['02','03','04','05','06','10','11'] — 02-05 are the real
+// "grants" group, but 06 and 10 belong to USASpending's "direct_payments"
+// group and 11 belongs to "other_financial_assistance". Mixing codes from
+// three different groups in one request is exactly what their validator
+// rejects. Narrowed back to the actual grants group only. Confirmed live via
+// USASpending's own /api/v2/references/award_types/ endpoint that 02, 03,
+// 04, 05 are still all in the "grants" group as of this date.
+//
 // This worker runs on a schedule (see wrangler.toml) and also exposes a
 // manual trigger via GET request, gated by a shared secret, so it can be
 // debugged without waiting for the next scheduled run.
@@ -53,10 +64,13 @@ function slugify(text) {
     .slice(0, 80);
 }
 
-// USASpending's grant-family award type codes. NIH awards are typically
-// "04" (Project Grant) or "05" (Cooperative Agreement), but the full grant
-// set is included so this isn't overly narrow on a first pass.
-const GRANT_AWARD_TYPE_CODES = ['02', '03', '04', '05', '06', '10', '11'];
+// USASpending's "grants" award-type group, confirmed live against
+// /api/v2/references/award_types/ on 2026-12-22: 02 (Block Grant),
+// 03 (Formula Grant), 04 (Project Grant), 05 (Cooperative Agreement).
+// Do NOT add 06/10 (direct_payments) or 09/11 (other_financial_assistance)
+// here — USASpending rejects any award_type_codes array that spans more
+// than one of its groups.
+const GRANT_AWARD_TYPE_CODES = ['02', '03', '04', '05'];
 
 function parseAward(result) {
   const awardId = result.generated_internal_id || result['Award ID'];
