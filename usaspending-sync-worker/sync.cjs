@@ -56,6 +56,19 @@
 // site, since a handful of Medicaid records alone run into the hundreds
 // of billions each.
 //
+// UPDATE 8: added honest cost/schedule history tracking. Every sync cycle
+// now appends one row to award_funding_history per award (no new API call
+// — we already fetch 'Award Amount' every run), so cost growth becomes a
+// real observed series instead of only ever showing "right now." It also
+// now captures 'End Date' (previously fetched in the API request but never
+// parsed) and writes a new award_period_history row only when an award's
+// end date actually differs from the last one on file for it — so a
+// shifted end date is a real, detectable signal of schedule drift, not a
+// guess. Neither table is backfilled with history that predates this
+// change; the frontend is expected to label early data honestly as
+// "tracked since [date]" rather than implying it's the award's true
+// original terms.
+//
 // NOTE: funding_opportunity_number is still NOT populated by this script.
 // That field only comes from USASpending's per-award detail endpoint, not
 // the bulk search endpoint used here — left NULL honestly rather than
@@ -165,6 +178,7 @@ function parseAward(result, agencyCode) {
   const amountRaw = result['Award Amount'];
   const amount = typeof amountRaw === 'number' ? Math.round(amountRaw) : parseInt(amountRaw, 10);
   const startDate = result['Start Date'] || null; // "YYYY-MM-DD"
+  const endDate = result['End Date'] || null; // "YYYY-MM-DD" — now captured (UPDATE 8); was fetched but unused before
   const cfdaNumber = result['CFDA Number'] || null;
   const placeOfPerformanceStateCode = result['Place of Performance State Code'] || null;
 
@@ -175,6 +189,7 @@ function parseAward(result, agencyCode) {
     recipient_slug: slugify(recipientName),
     amount: Number.isFinite(amount) ? amount : null,
     award_date: startDate,
+    period_end_date: endDate,
     fiscal_year: startDate ? fiscalYearFromDate(startDate) : currentFiscalYear(),
     cfda_number: cfdaNumber,
     place_of_performance_state_code: placeOfPerformanceStateCode,
@@ -305,10 +320,22 @@ async function fetchAwardsForAgency(agencyConfig) {
 // place_of_performance_state_id, so no separate round-trip lookups are
 // needed before writing). opportunity_id and match_confidence are
 // deliberately NOT set here — that's the separate matching job's job.
+//
+// UPDATE 8 adds two more statements per award, both additive/history-only
+// and never read by the matching job or anything else upstream:
+//   - award_funding_history: always appends one row this cycle (no new
+//     API call — we already have `amount` from the same fetch).
+//   - award_period_history: only appends when period_end_date differs
+//     from the last row on file for this award, so the table only grows
+//     when an end date actually moves. Uses `IS NOT` rather than `!=` so
+//     the very first row (no prior history, subquery returns NULL) still
+//     inserts correctly, and an award with a genuinely unknown end date
+//     (NULL) doesn't get a spurious row.
 function buildSql(awards) {
   const statements = [];
 
   let excludedEntitlementCount = 0;
+  let processedCount = 0;
 
   for (const award of awards) {
     if (!award.award_id || !award.amount || !award.award_date) continue; // skip incomplete records
@@ -316,6 +343,8 @@ function buildSql(awards) {
       excludedEntitlementCount++;
       continue; // mandatory entitlement/formula program, not a real grant opportunity — see EXCLUDED_ENTITLEMENT_CFDAS above
     }
+
+    processedCount++;
 
     statements.push(
       `INSERT INTO recipients (slug, name) VALUES (${sqlEscape(award.recipient_slug)}, ${sqlEscape(award.recipient_name)}) ON CONFLICT(slug) DO NOTHING;`
@@ -347,9 +376,25 @@ function buildSql(awards) {
         place_of_performance_state_id = excluded.place_of_performance_state_id,
         last_synced_at = excluded.last_synced_at;
     `);
+
+    statements.push(`
+      INSERT INTO award_funding_history (award_id, amount)
+      VALUES (${sqlEscape(award.award_id)}, ${award.amount});
+    `);
+
+    statements.push(`
+      INSERT INTO award_period_history (award_id, period_end_date)
+      SELECT ${sqlEscape(award.award_id)}, ${sqlEscape(award.period_end_date)}
+      WHERE ${sqlEscape(award.period_end_date)} IS NOT (
+        SELECT period_end_date FROM award_period_history
+        WHERE award_id = ${sqlEscape(award.award_id)}
+        ORDER BY synced_at DESC, id DESC
+        LIMIT 1
+      );
+    `);
   }
 
-  return { sql: statements.join('\n'), processed: statements.length / 2, excludedEntitlementCount };
+  return { sql: statements.join('\n'), processed: processedCount, excludedEntitlementCount };
 }
 
 function runD1File(sqlFilePath) {
